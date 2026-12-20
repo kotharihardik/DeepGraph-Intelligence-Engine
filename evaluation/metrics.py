@@ -1,178 +1,196 @@
-"""
-evaluation/metrics.py
-=====================
-Shared metric functions used by both graph and LLM evaluators.
+"""Evaluation metrics.
 
-Metric origins
---------------
-* Exact Match / Token F1         — Yang et al. 2018, HotpotQA official eval script
-* Answer Precision / Recall      — token-overlap diagnostics used in this project
-* Substring Match                — HotpotQA-style string containment check
-* Evidence Recall@k              — HotpotQA-style retrieval/evidence check
+Answer quality (lexical)
+  em, f1                 official HotpotQA / SQuAD normalisation (Yang et al., 2018)
+  acc (cover-EM)         gold answer contained in the prediction; standard in
+                         LLM-reader papers (e.g. IRCoT, Self-RAG) because LLMs
+                         answer correctly but verbosely
+Answer quality (semantic) - computed post hoc in evaluation/judge.py
+  sas                    Semantic Answer Similarity, cross-encoder STS
+                         (Risch et al., 2021)
+  llm_judge              LLM-as-a-judge correctness against the gold answer
+Evidence / explainability (HotpotQA official)
+  sp_em, sp_f1           supporting-fact EM/F1 over (title, sentence) pairs
+  joint_em, joint_f1     answer AND supporting facts both right
+Retrieval
+  sp_recall@k            fraction of gold supporting sentences in top-k
+  para_both@k            both (all) gold paragraphs in top-k paragraphs
+  para_recall@k          fraction of gold paragraphs in top-k
+Faithfulness / hallucination
+  grounded               answer string appears in the context given to the
+                         reader (yes/no answers count as grounded only if the
+                         reader cited evidence)
+  hallucination          wrong AND not grounded: the answer was not taken from
+                         the evidence at all
+  nli_faithful           cited evidence entails the answer statement (NLI
+                         cross-encoder, computed post hoc in judge.py)
+  citation_precision     cited sentences that are gold supporting facts
+Calibration
+  auroc, ece             does the system's confidence separate right from wrong
+Statistics
+  bootstrap_ci           95% percentile bootstrap CI of a mean
+  paired_bootstrap       two-sided p-value for the difference of two systems
+                         on the same questions
 """
-
 from __future__ import annotations
 
-import random
 import re
 import string
 from collections import Counter
-from typing import List, Dict, Tuple, Optional
+from typing import Dict, Iterable, List, Sequence, Set, Tuple
+
+import numpy as np
 
 
-# ===========================================================================
-# Question Sampling (shared so graph & LLM use identical question sets)
-# ===========================================================================
-
-def sample_questions(
-    all_data: List[Dict],
-    num_questions: int,
-    seed: int = 42,
-) -> List[Dict]:
-    """
-    Stratified sample of `num_questions` questions from HotpotQA.
-
-    - Split equally across easy / medium / hard.
-    - Within each level split equally between bridge and comparison.
-    - Uses `seed` for reproducibility.
-
-    If `num_questions == 0` the entire dataset is returned.
-    """
-    if num_questions == 0:
-        return all_data
-
-    levels = ["easy", "medium", "hard"]
-    pools: Dict[str, List] = {}
-    rng = random.Random(seed)
-
-    for lvl in levels:
-        lvl_items = [item for item in all_data if item.get("level") == lvl]
-        bridge     = [i for i in lvl_items if i.get("type") == "bridge"]
-        comparison = [i for i in lvl_items if i.get("type") == "comparison"]
-        bridge_rng = random.Random(seed)
-        bridge_rng.shuffle(bridge)
-        comparison_rng = random.Random(seed)
-        comparison_rng.shuffle(comparison)
-        pools[f"{lvl}_bridge"]     = bridge
-        pools[f"{lvl}_comparison"] = comparison
-
-    per_level = num_questions // 3
-    remainder = num_questions % 3
-    selected: List[Dict] = []
-
-    for i, lvl in enumerate(levels):
-        level_count  = per_level + (1 if i < remainder else 0)
-        bridge_count = level_count // 2
-        comp_count   = level_count - bridge_count
-        bk, ck       = f"{lvl}_bridge", f"{lvl}_comparison"
-        tb = min(bridge_count, len(pools[bk]))
-        tc = min(comp_count,   len(pools[ck]))
-        selected.extend(pools[bk][:tb])
-        selected.extend(pools[ck][:tc])
-
-    rng.shuffle(selected)
-    return selected
-
-
-# ===========================================================================
-# Text Normalisation (HotpotQA official)
-# ===========================================================================
-
+# ------------------------------------------------------------------- answers
 def normalize_answer(s: str) -> str:
-    """HotpotQA official answer normalisation."""
-    def remove_articles(text: str) -> str:
-        return re.sub(r'\b(a|an|the)\b', ' ', text)
-
-    def white_space_fix(text: str) -> str:
-        return ' '.join(text.split())
-
-    def remove_punc(text: str) -> str:
-        exclude = set(string.punctuation)
-        return ''.join(ch for ch in text if ch not in exclude)
-
-    return white_space_fix(remove_articles(remove_punc(s.lower())))
+    s = (s or "").lower()
+    s = "".join(ch for ch in s if ch not in set(string.punctuation))
+    s = re.sub(r"\b(a|an|the)\b", " ", s)
+    return " ".join(s.split())
 
 
-def get_tokens(s: str) -> List[str]:
-    return normalize_answer(s).split() if s else []
+def em(pred: str, gold: str) -> float:
+    return float(normalize_answer(pred) == normalize_answer(gold))
 
 
-# ===========================================================================
-# Exact Match
-# ===========================================================================
-
-def exact_match(prediction: str, ground_truth: str) -> float:
-    """
-    HotpotQA Exact Match (EM).
-    Returns 1.0 if normalised strings are identical, else 0.0.
-    """
-    return float(normalize_answer(prediction) == normalize_answer(ground_truth))
-
-
-# ===========================================================================
-# Token F1
-# ===========================================================================
-
-def substring_match(prediction: str, ground_truth: str) -> float:
-    """Return 1.0 when the normalized answer strings contain each other."""
-    pred = normalize_answer(prediction)
-    truth = normalize_answer(ground_truth)
-    if pred in truth or truth in pred:
-        return 1.0
-    return 0.0
+def f1_prf(pred: str, gold: str) -> Tuple[float, float, float]:
+    """Official HotpotQA F1 (yes/no/noanswer must match exactly)."""
+    np_, ng = normalize_answer(pred), normalize_answer(gold)
+    special = {"yes", "no", "noanswer"}
+    if (np_ in special or ng in special) and np_ != ng:
+        return 0.0, 0.0, 0.0
+    pt, gt = np_.split(), ng.split()
+    common = Counter(pt) & Counter(gt)
+    same = sum(common.values())
+    if same == 0:
+        return 0.0, 0.0, 0.0
+    p, r = same / len(pt), same / len(gt)
+    return 2 * p * r / (p + r), p, r
 
 
-def precision_recall_f1(prediction: str, ground_truth: str) -> Dict[str, float]:
-    """Token overlap precision / recall / F1 using normalized HotpotQA tokens."""
-    pred_tokens  = get_tokens(prediction)
-    truth_tokens = get_tokens(ground_truth)
-
-    common   = Counter(pred_tokens) & Counter(truth_tokens)
-    num_same = sum(common.values())
-
-    if num_same == 0:
-        return {"precision": 0.0, "recall": 0.0, "f1": 0.0}
-
-    precision = num_same / len(pred_tokens) if pred_tokens else 0.0
-    recall    = num_same / len(truth_tokens) if truth_tokens else 0.0
-    if precision + recall == 0:
-        return {"precision": 0.0, "recall": 0.0, "f1": 0.0}
-    f1        = 2 * precision * recall / (precision + recall)
-
-    return {"precision": precision, "recall": recall, "f1": f1}
+def f1(pred: str, gold: str) -> float:
+    return f1_prf(pred, gold)[0]
 
 
-def evidence_recall_at_k(
-    evidence_texts: List[str],
-    gold_answer: str,
-    k: int = 5,
-) -> float:
-    """
-    HotpotQA-style evidence recall@k.
-
-    Returns 1.0 when either the gold answer appears in the evidence span or the
-    evidence span is a substring of the gold answer.
-    """
-    if not evidence_texts:
+def cover_em(pred: str, gold: str) -> float:
+    np_, ng = normalize_answer(pred), normalize_answer(gold)
+    if not ng:
         return 0.0
-
-    norm_gold = normalize_answer(gold_answer)
-    for text in evidence_texts[:k]:
-        norm_text = normalize_answer(text)
-        if norm_gold in norm_text or norm_text in norm_gold:
-            return 1.0
-    return 0.0
+    return float(re.search(rf"(^| ){re.escape(ng)}( |$)", np_) is not None)
 
 
-# ===========================================================================
-# Aggregate helper
-# ===========================================================================
+def best_over(fn, pred: str, golds: Sequence[str]) -> float:
+    return max(fn(pred, g) for g in golds) if golds else 0.0
 
-def aggregate(
-    records: List[Dict],
-    key: str,
-    default: float = 0.0,
-) -> float:
-    """Mean of `key` across `records`, or `default` if empty."""
-    vals = [r[key] for r in records if key in r and r[key] is not None]
-    return round(sum(vals) / len(vals), 4) if vals else default
+
+def answer_metrics(pred: str, golds: Sequence[str]) -> Dict[str, float]:
+    # Cover-EM ignores very short aliases (MuSiQue lists "IN" for India), which
+    # would otherwise match any prediction containing the word "in"; for those
+    # aliases only an exact match counts.
+    long_golds = [g for g in golds if len(normalize_answer(g)) >= 3]
+    acc = max(best_over(cover_em, pred, long_golds), best_over(em, pred, golds))
+    return {"em": best_over(em, pred, golds),
+            "f1": best_over(f1, pred, golds),
+            "acc": acc}
+
+
+# ---------------------------------------------------------- supporting facts
+def sp_metrics(pred: Set[Tuple[int, int]], gold: Set[Tuple[int, int]]) -> Dict[str, float]:
+    tp = len(pred & gold)
+    p = tp / len(pred) if pred else 0.0
+    r = tp / len(gold) if gold else 0.0
+    f = 2 * p * r / (p + r) if p + r else 0.0
+    return {"sp_em": float(pred == gold), "sp_f1": f, "sp_prec": p, "sp_recall": r}
+
+
+def joint_metrics(ans: Dict[str, float], ans_p: float, ans_r: float,
+                  sp: Dict[str, float]) -> Dict[str, float]:
+    jp, jr = ans_p * sp["sp_prec"], ans_r * sp["sp_recall"]
+    jf = 2 * jp * jr / (jp + jr) if jp + jr else 0.0
+    return {"joint_em": ans["em"] * sp["sp_em"], "joint_f1": jf}
+
+
+# ----------------------------------------------------------------- retrieval
+def retrieval_metrics(ranked_sents: Sequence[Tuple[int, int]], gold_sents: Set[Tuple[int, int]],
+                      ranked_pids: Sequence[int], gold_pids: Set[int],
+                      ks_sent=(2, 5, 10), ks_para=(2, 3, 5)) -> Dict[str, float]:
+    out = {}
+    if gold_sents:
+        for k in ks_sent:
+            out[f"sp_recall@{k}"] = len(set(ranked_sents[:k]) & gold_sents) / len(gold_sents)
+    if gold_pids:
+        for k in ks_para:
+            top = set(ranked_pids[:k])
+            out[f"para_recall@{k}"] = len(top & gold_pids) / len(gold_pids)
+            out[f"para_both@{k}"] = float(gold_pids <= top)
+        rr = 0.0
+        for i, p in enumerate(ranked_pids):
+            if p in gold_pids:
+                rr = 1.0 / (i + 1)
+                break
+        out["para_mrr"] = rr
+    return out
+
+
+# --------------------------------------------------------- groundedness
+def grounded(pred: str, context: str, cited_any: bool) -> float:
+    n = normalize_answer(pred)
+    if not n:
+        return 0.0
+    if n in ("yes", "no"):
+        return float(cited_any)
+    return float(f" {n} " in f" {normalize_answer(context)} ")
+
+
+# --------------------------------------------------------------- calibration
+def auroc(conf: Sequence[float], correct: Sequence[float]) -> float:
+    conf, correct = np.asarray(conf, float), np.asarray(correct, float) > 0.5
+    pos, neg = conf[correct], conf[~correct]
+    if len(pos) == 0 or len(neg) == 0:
+        return float("nan")
+    # Mann-Whitney U statistic with ties counted as 1/2.
+    gt = (pos[:, None] > neg[None, :]).sum() + 0.5 * (pos[:, None] == neg[None, :]).sum()
+    return float(gt / (len(pos) * len(neg)))
+
+
+def ece(conf: Sequence[float], correct: Sequence[float], bins: int = 10) -> float:
+    conf, correct = np.asarray(conf, float), np.asarray(correct, float)
+    edges = np.linspace(0, 1, bins + 1)
+    total = 0.0
+    for lo, hi in zip(edges[:-1], edges[1:]):
+        m = (conf > lo) & (conf <= hi) if lo > 0 else (conf >= lo) & (conf <= hi)
+        if m.any():
+            total += m.mean() * abs(conf[m].mean() - correct[m].mean())
+    return float(total)
+
+
+# ---------------------------------------------------------------- statistics
+def bootstrap_ci(values: Iterable[float], n_boot: int = 2000, seed: int = 0,
+                 alpha: float = 0.05) -> Tuple[float, float, float]:
+    v = np.asarray(list(values), float)
+    v = v[~np.isnan(v)]
+    if v.size == 0:
+        return float("nan"), float("nan"), float("nan")
+    rng = np.random.default_rng(seed)
+    means = v[rng.integers(0, v.size, size=(n_boot, v.size))].mean(axis=1)
+    lo, hi = np.percentile(means, [100 * alpha / 2, 100 * (1 - alpha / 2)])
+    return float(v.mean()), float(lo), float(hi)
+
+
+def paired_bootstrap(a: Sequence[float], b: Sequence[float], n_boot: int = 10000,
+                     seed: int = 0) -> Dict[str, float]:
+    """Two-sided paired bootstrap test of mean(a) - mean(b) (Efron & Tibshirani)."""
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    d = a - b
+    rng = np.random.default_rng(seed)
+    boots = d[rng.integers(0, d.size, size=(n_boot, d.size))].mean(axis=1)
+    p = 2 * min((boots <= 0).mean(), (boots >= 0).mean())
+    lo, hi = np.percentile(boots, [2.5, 97.5])
+    return {"diff": float(d.mean()), "ci_lo": float(lo), "ci_hi": float(hi),
+            "p_value": float(min(1.0, p))}
+
+
+def mean(values: Iterable[float]) -> float:
+    v = [x for x in values if x is not None and not (isinstance(x, float) and np.isnan(x))]
+    return float(np.mean(v)) if v else float("nan")
